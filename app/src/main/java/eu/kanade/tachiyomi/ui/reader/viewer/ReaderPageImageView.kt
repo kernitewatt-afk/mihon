@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.PointF
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.Animatable
 import android.graphics.drawable.BitmapDrawable
@@ -22,6 +23,7 @@ import androidx.annotation.StyleRes
 import androidx.appcompat.widget.AppCompatImageView
 import androidx.core.os.postDelayed
 import androidx.core.view.isVisible
+import ca.mpreg.imagedecoder.ImageDecoder as NativeImageDecoder
 import coil3.asDrawable
 import coil3.dispose
 import coil3.imageLoader
@@ -41,8 +43,16 @@ import eu.kanade.tachiyomi.data.coil.ImageDecoder
 import eu.kanade.tachiyomi.data.coil.cropBorders
 import eu.kanade.tachiyomi.data.coil.webtoonStrips
 import eu.kanade.tachiyomi.ui.reader.viewer.webtoon.WebtoonStripImageView
+import eu.kanade.tachiyomi.util.system.SmartBorderCropper
 import eu.kanade.tachiyomi.util.system.animatorDurationScale
 import eu.kanade.tachiyomi.util.view.isVisibleOnScreen
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okio.BufferedSource
 
 /**
@@ -88,6 +98,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
     }
 
     private var stripRequest: Disposable? = null
+    private val viewScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var cropJob: Job? = null
 
     private var config: Config? = null
 
@@ -222,6 +234,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
     }
 
     fun recycle() {
+        cropJob?.cancel()
+        cropJob = null
         stripRequest?.dispose()
         stripRequest = null
         pageView?.let {
@@ -330,10 +344,12 @@ open class ReaderPageImageView @JvmOverloads constructor(
         data: Any,
         config: Config,
     ) = (pageView as? SubsamplingScaleImageView)?.apply {
+        cropJob?.cancel()
+        cropJob = null
         setDoubleTapZoomDuration(config.zoomDuration.getSystemScaledDuration())
         setMinimumScaleType(config.minimumScaleType)
         setMinimumDpi(1) // Just so that very small image will be fit for initial load
-        setCropBorders(config.cropBorders)
+        setCropBorders(false)
         setOnImageEventListener(
             object : SubsamplingScaleImageView.DefaultOnImageEventListener() {
                 override fun onReady() {
@@ -350,16 +366,71 @@ open class ReaderPageImageView @JvmOverloads constructor(
 
         when (data) {
             is BitmapDrawable -> {
-                setImage(ImageSource.bitmap(data.bitmap))
+                val bitmap = if (config.cropBorders) {
+                    SmartBorderCropper.cropBitmap(data.bitmap)
+                } else {
+                    data.bitmap
+                }
+                setImage(ImageSource.bitmap(bitmap))
                 isVisible = true
             }
             is BufferedSource -> {
-                setImage(ImageSource.inputStream(data.inputStream()))
-                isVisible = true
+                if (!config.cropBorders) {
+                    setImage(ImageSource.inputStream(data.inputStream()))
+                    isVisible = true
+                } else {
+                    cropJob = viewScope.launch {
+                        val (bytes, cropRect) = withContext(Dispatchers.Default) {
+                            val rawBytes = data.use { it.readByteArray() }
+                            rawBytes to detectCropRectFromBytes(rawBytes)
+                        }
+                        if (!isActive) return@launch
+                        val source = ImageSource.inputStream(bytes.inputStream())
+                        if (cropRect != null) {
+                            source.region(cropRect)
+                        }
+                        setImage(source)
+                        isVisible = true
+                    }
+                }
             }
             else -> {
                 throw IllegalArgumentException("Not implemented for class ${data::class.simpleName}")
             }
+        }
+    }
+
+    private fun detectCropRectFromBytes(bytes: ByteArray): Rect? {
+        return try {
+            NativeImageDecoder.open(bytes.inputStream()).use { dec ->
+                val fullW = dec.width
+                val fullH = dec.height
+                if (fullW <= 0 || fullH <= 0) return null
+                val maxDim = maxOf(fullW, fullH)
+                var sampleSize = 1
+                while (maxDim / sampleSize > 1600 && sampleSize < 8) {
+                    sampleSize *= 2
+                }
+                val probe = dec.decodeToBitmap(null, sampleSize)
+                try {
+                    val probeRect = SmartBorderCropper.findCropRect(probe) ?: return null
+                    val scaleX = fullW.toFloat() / probe.width
+                    val scaleY = fullH.toFloat() / probe.height
+                    val left = (probeRect.left * scaleX).toInt().coerceIn(0, fullW - 1)
+                    val top = (probeRect.top * scaleY).toInt().coerceIn(0, fullH - 1)
+                    val right = (probeRect.right * scaleX).toInt().coerceIn(left + 1, fullW)
+                    val bottom = (probeRect.bottom * scaleY).toInt().coerceIn(top + 1, fullH)
+                    if (left == 0 && top == 0 && right == fullW && bottom == fullH) {
+                        null
+                    } else {
+                        Rect(left, top, right, bottom)
+                    }
+                } finally {
+                    probe.recycle()
+                }
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
