@@ -14,6 +14,7 @@ import coil3.decode.Decoder
 import coil3.decode.ImageSource
 import coil3.fetch.SourceFetchResult
 import coil3.request.Options
+import eu.kanade.tachiyomi.util.system.SmartBorderCropper
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okio.BufferedSource
@@ -130,15 +131,27 @@ class ImageDecoder(private val resources: ImageSource, private val options: Opti
             val config = if (isHdr) Bitmap.Config.RGBA_F16 else Bitmap.Config.ARGB_8888
             val bytesPerPixel = if (isHdr) 8 else 4
             val rowBytes = frame.width * bytesPerPixel
-            val scale = stripWidth.toFloat() / frame.width
 
+            val cropRect = if (options.cropBorders && !isHdr) {
+                SmartBorderCropper.findCropRect(frame.image, frame.width, frame.height)
+            } else {
+                null
+            }
+            val cropLeft = cropRect?.left ?: 0
+            val cropTop = cropRect?.top ?: 0
+            val cropRight = cropRect?.right ?: frame.width
+            val cropBottom = cropRect?.bottom ?: frame.height
+            val cropWidth = (cropRight - cropLeft).coerceAtLeast(1)
+            val cropHeight = (cropBottom - cropTop).coerceAtLeast(1)
+
+            val scale = stripWidth.toFloat() / cropWidth
             // Strips of about the same size in bytes, so each takes about as long to upload
             val stripRows = (STRIP_BYTES / (stripWidth * bytesPerPixel)).coerceAtLeast(1)
-            val bandRows = (stripRows / scale).toInt().coerceIn(1, frame.height)
+            val bandRows = (stripRows / scale).toInt().coerceIn(1, cropHeight)
             val matrix = Matrix().apply { setScale(scale, scale) }
             val band = createBitmap(frame.width, bandRows, config)
-            val strips = (0..<frame.height step bandRows).map { top ->
-                val rows = min(bandRows, frame.height - top)
+            val strips = (cropTop..<cropBottom step bandRows).map { top ->
+                val rows = min(bandRows, cropBottom - top)
                 if (rows != band.height) band.reconfigure(frame.width, rows, config)
                 band.copyPixelsFromBuffer(
                     frame.image.duplicate().apply {
@@ -146,8 +159,8 @@ class ImageDecoder(private val resources: ImageSource, private val options: Opti
                         limit((top + rows) * rowBytes)
                     },
                 )
-                val strip = if (stripWidth < frame.width) {
-                    Bitmap.createBitmap(band, 0, 0, frame.width, rows, matrix, true)
+                val strip = if (cropLeft > 0 || cropWidth < frame.width || stripWidth != cropWidth) {
+                    Bitmap.createBitmap(band, cropLeft, 0, cropWidth, rows, matrix, true)
                 } else {
                     band
                 }
