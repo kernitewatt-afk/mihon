@@ -1,0 +1,37 @@
+name: Build Custom Mihon APK
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version-file: .github/.java-version
+          distribution: temurin
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode Keystore
+        run: echo "${{ secrets.SIGNING_KEYSTORE_BASE64 }}" | base64 -d > app/custom.jks
+
+      - name: Build Custom APK
+        env:
+          MIHON_GITHUB_RELEASE: 'true'
+          storeFile: custom.jks
+          storePassword: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          keyAlias: ${{ secrets.SIGNING_KEY_ALIAS }}
+          keyPassword: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: ./gradlew assembleNightly -Pdist=ci
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: mihon-custom-crop-apk
+          path: app/build/outputs/apk/nightly/*.apk
