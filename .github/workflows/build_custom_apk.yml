@@ -28,10 +28,10 @@ jobs:
           storePassword: ${{ secrets.SIGNING_STORE_PASSWORD }}
           keyAlias: ${{ secrets.SIGNING_KEY_ALIAS }}
           keyPassword: ${{ secrets.SIGNING_KEY_PASSWORD }}
-        run: ./gradlew assembleNightly -Pdist=ci
+        run: ./gradlew assembleRelease -Pdist=ci
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: mihon-custom-crop-apk
-          path: app/build/outputs/apk/nightly/*.apk
+          path: app/build/outputs/apk/release/*.apk
