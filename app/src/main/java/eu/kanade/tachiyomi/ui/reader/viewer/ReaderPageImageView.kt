@@ -23,7 +23,7 @@ import androidx.annotation.StyleRes
 import androidx.appcompat.widget.AppCompatImageView
 import androidx.core.os.postDelayed
 import androidx.core.view.isVisible
-import ca.mpreg.imagedecoder.ImageDecoder as NativeImageDecoder
+
 import coil3.asDrawable
 import coil3.dispose
 import coil3.imageLoader
@@ -54,7 +54,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okio.BufferedSource
-
+import ca.mpreg.imagedecoder.ImageDecoder as NativeImageDecoder
 /**
  * A wrapper view for showing page image.
  *
