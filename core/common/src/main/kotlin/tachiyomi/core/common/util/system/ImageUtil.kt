@@ -110,38 +110,69 @@ object ImageUtil {
         return options.outWidth > options.outHeight
     }
 
+    private fun decodeBitmap(imageSource: BufferedSource): Bitmap? {
+        return BitmapFactory.decodeStream(imageSource.peek().inputStream()) ?: try {
+            ImageDecoder.open(imageSource.peek().inputStream()).use { dec ->
+                val hdr = dec.isHdr
+                dec.decodeNext().use { res ->
+                    val config = if (hdr) Bitmap.Config.RGBA_F16 else Bitmap.Config.ARGB_8888
+                    createBitmap(res.width, res.height, config).also { bitmap ->
+                        res.image.rewind()
+                        bitmap.copyPixelsFromBuffer(res.image)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR) { "decodeBitmap: ${e.message}" }
+            null
+        }
+    }
+
     /**
      * Extract the 'side' part from [BufferedSource] and return it as [BufferedSource].
      */
     fun splitInHalf(imageSource: BufferedSource, side: Side): BufferedSource {
-        val imageBitmap = BitmapFactory.decodeStream(imageSource.inputStream())
-        val height = imageBitmap.height
-        val width = imageBitmap.width
+        val imageBitmap = decodeBitmap(imageSource) ?: return imageSource.peek()
+        return try {
+            val height = imageBitmap.height
+            val width = imageBitmap.width
+            if (width < 2 || height < 1) return imageSource.peek()
 
-        val singlePage = Rect(0, 0, width / 2, height)
-
-        val half = createBitmap(width / 2, height)
-        val part = when (side) {
-            Side.RIGHT -> Rect(width - width / 2, 0, width, height)
-            Side.LEFT -> Rect(0, 0, width / 2, height)
+            val singlePage = Rect(0, 0, width / 2, height)
+            val half = createBitmap(width / 2, height)
+            try {
+                val part = when (side) {
+                    Side.RIGHT -> Rect(width - width / 2, 0, width, height)
+                    Side.LEFT -> Rect(0, 0, width / 2, height)
+                }
+                half.applyCanvas {
+                    drawBitmap(imageBitmap, part, singlePage, null)
+                }
+                val output = Buffer()
+                half.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
+                output
+            } finally {
+                half.recycle()
+            }
+        } finally {
+            imageBitmap.recycle()
         }
-        half.applyCanvas {
-            drawBitmap(imageBitmap, part, singlePage, null)
-        }
-        val output = Buffer()
-        half.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
-
-        return output
     }
 
     fun rotateImage(imageSource: BufferedSource, degrees: Float): BufferedSource {
-        val imageBitmap = BitmapFactory.decodeStream(imageSource.inputStream())
-        val rotated = rotateBitMap(imageBitmap, degrees)
-
-        val output = Buffer()
-        rotated.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
-
-        return output
+        val imageBitmap = decodeBitmap(imageSource) ?: return imageSource.peek()
+        return try {
+            val rotated = rotateBitMap(imageBitmap, degrees)
+            try {
+                val output = Buffer()
+                rotated.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
+                output
+            } finally {
+                if (rotated !== imageBitmap) rotated.recycle()
+            }
+        } finally {
+            imageBitmap.recycle()
+        }
     }
 
     private fun rotateBitMap(bitmap: Bitmap, degrees: Float): Bitmap {
@@ -153,31 +184,40 @@ object ImageUtil {
      * Split the image into left and right parts, then merge them into a new image.
      */
     fun splitAndMerge(imageSource: BufferedSource, upperSide: Side): BufferedSource {
-        val imageBitmap = BitmapFactory.decodeStream(imageSource.inputStream())
-        val height = imageBitmap.height
-        val width = imageBitmap.width
+        val imageBitmap = decodeBitmap(imageSource) ?: return imageSource.peek()
+        return try {
+            val height = imageBitmap.height
+            val width = imageBitmap.width
+            if (width < 2 || height < 1) return imageSource.peek()
 
-        val result = createBitmap(width / 2, height * 2)
-        result.applyCanvas {
-            // right -> upper
-            val rightPart = when (upperSide) {
-                Side.RIGHT -> Rect(width - width / 2, 0, width, height)
-                Side.LEFT -> Rect(0, 0, width / 2, height)
+            val result = createBitmap(width / 2, height * 2)
+            try {
+                result.applyCanvas {
+                    // right -> upper
+                    val rightPart = when (upperSide) {
+                        Side.RIGHT -> Rect(width - width / 2, 0, width, height)
+                        Side.LEFT -> Rect(0, 0, width / 2, height)
+                    }
+                    val upperPart = Rect(0, 0, width / 2, height)
+                    drawBitmap(imageBitmap, rightPart, upperPart, null)
+                    // left -> bottom
+                    val leftPart = when (upperSide) {
+                        Side.LEFT -> Rect(width - width / 2, 0, width, height)
+                        Side.RIGHT -> Rect(0, 0, width / 2, height)
+                    }
+                    val bottomPart = Rect(0, height, width / 2, height * 2)
+                    drawBitmap(imageBitmap, leftPart, bottomPart, null)
+                }
+
+                val output = Buffer()
+                result.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
+                output
+            } finally {
+                result.recycle()
             }
-            val upperPart = Rect(0, 0, width / 2, height)
-            drawBitmap(imageBitmap, rightPart, upperPart, null)
-            // left -> bottom
-            val leftPart = when (upperSide) {
-                Side.LEFT -> Rect(width - width / 2, 0, width, height)
-                Side.RIGHT -> Rect(0, 0, width / 2, height)
-            }
-            val bottomPart = Rect(0, height, width / 2, height * 2)
-            drawBitmap(imageBitmap, leftPart, bottomPart, null)
+        } finally {
+            imageBitmap.recycle()
         }
-
-        val output = Buffer()
-        result.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
-        return output
     }
 
     enum class Side {
