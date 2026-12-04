@@ -110,6 +110,70 @@ object ImageUtil {
         return options.outWidth > options.outHeight
     }
 
+    /**
+     * Check whether a wide image has a vertical solid-color gutter near the center,
+     * meaning it is likely two separate pages stitched together rather than a continuous spread.
+     */
+    fun hasCenterGutter(imageSource: BufferedSource): Boolean {
+        val bitmap = decodeBitmap(imageSource) ?: return false
+        return try {
+            val width = bitmap.width
+            val height = bitmap.height
+            if (width < 20 || height < 20) return false
+
+            val startX = (width * 0.46).toInt().coerceIn(0, width - 1)
+            val endX = (width * 0.54).toInt().coerceIn(startX, width - 1)
+            val bandWidth = endX - startX + 1
+
+            val yStart = (height * 0.05).toInt().coerceIn(0, height - 1)
+            val yEnd = (height * 0.95).toInt().coerceIn(yStart + 1, height)
+            val scanHeight = yEnd - yStart
+            if (bandWidth <= 0 || scanHeight <= 0) return false
+
+            val scanBitmap = if (bitmap.config == Bitmap.Config.HARDWARE) {
+                bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return false
+            } else {
+                bitmap
+            }
+
+            try {
+                val pixels = IntArray(bandWidth * scanHeight)
+                scanBitmap.getPixels(pixels, 0, bandWidth, startX, yStart, bandWidth, scanHeight)
+
+                val minSolidCount = (scanHeight * 0.99).toInt()
+                for (col in 0..<bandWidth) {
+                    var whiteCount = 0
+                    var blackCount = 0
+                    var index = col
+                    for (row in 0..<scanHeight) {
+                        val pixel = pixels[index]
+                        val a = pixel.alpha
+                        val r = pixel.red
+                        val g = pixel.green
+                        val b = pixel.blue
+                        if (a < 20 || (r > 220 && g > 220 && b > 220)) {
+                            whiteCount++
+                        } else if (r < 30 && g < 30 && b < 30) {
+                            blackCount++
+                        }
+                        index += bandWidth
+                    }
+                    if (whiteCount >= minSolidCount || blackCount >= minSolidCount) {
+                        return true
+                    }
+                }
+                false
+            } finally {
+                if (scanBitmap !== bitmap) scanBitmap.recycle()
+            }
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR) { "hasCenterGutter: ${e.message}" }
+            false
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
     private fun decodeBitmap(imageSource: BufferedSource): Bitmap? {
         return BitmapFactory.decodeStream(imageSource.peek().inputStream()) ?: try {
             ImageDecoder.open(imageSource.peek().inputStream()).use { dec ->
