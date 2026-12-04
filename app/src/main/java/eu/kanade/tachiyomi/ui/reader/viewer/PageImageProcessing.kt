@@ -27,7 +27,7 @@ fun DualPageSettings.processPagedImage(
         return splitInHalf(imageSource, page, isLeftToRight)
     }
 
-    val isDoublePage = ImageUtil.isWideImage(imageSource)
+    val isDoublePage = ImageUtil.isWideImage(imageSource) && ImageUtil.hasCenterGutter(imageSource)
     if (!isDoublePage) {
         return imageSource
     }
@@ -46,7 +46,7 @@ fun DualPageSettings.processStripImage(imageSource: BufferedSource): BufferedSou
     }
 
     if (dualPageSplit) {
-        val isDoublePage = ImageUtil.isWideImage(imageSource)
+        val isDoublePage = ImageUtil.isWideImage(imageSource) && ImageUtil.hasCenterGutter(imageSource)
         if (isDoublePage) {
             val upperSide = if (dualPageInvert) ImageUtil.Side.LEFT else ImageUtil.Side.RIGHT
             return ImageUtil.splitAndMerge(imageSource, upperSide)
