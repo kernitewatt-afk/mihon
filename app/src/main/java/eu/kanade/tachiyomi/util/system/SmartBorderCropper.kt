@@ -11,15 +11,24 @@ import kotlin.math.sqrt
 object SmartBorderCropper {
 
     private const val MIN_BORDER_LUMA = 185f
+    private const val ENABLE_BLACK_BORDER = true
+    private const val MAX_BLACK_LUMA = 55f
+    private const val GUARD_MIXED_POLARITY = false
     private const val MAX_INTRA_ROW_STD_DEV = 14f
     private const val MAX_ADJACENT_DELTA = 10f
     private const val MAX_INK_PIXEL_RATIO = 1.0f // %
     private const val LOOK_AHEAD_PX = 5
-    private const val MAX_CROP_PERCENT = 22
+    private const val MAX_CROP_PERCENT = 28
     private const val SAFETY_PADDING_PX = 2
     private const val INK_DELTA_THRESHOLD = 38f
 
     private enum class Edge { TOP, BOTTOM, LEFT, RIGHT }
+    private enum class BorderPolarity { WHITE, BLACK, NONE }
+
+    private data class EdgeResult(
+        val stop: Int,
+        val polarity: BorderPolarity,
+    )
 
     private data class LineStat(
         val meanLuma: Float,
@@ -66,10 +75,31 @@ object SmartBorderCropper {
         height: Int,
         getRgb: (x: Int, y: Int) -> Triple<Int, Int, Int>,
     ): Rect? {
-        val top = scanEdge(width, height, Edge.TOP, getRgb)
-        val bottom = height - scanEdge(width, height, Edge.BOTTOM, getRgb)
-        val left = scanEdge(width, height, Edge.LEFT, getRgb)
-        val right = width - scanEdge(width, height, Edge.RIGHT, getRgb)
+        val topRes = scanEdge(width, height, Edge.TOP, getRgb)
+        val bottomRes = scanEdge(width, height, Edge.BOTTOM, getRgb)
+        val leftRes = scanEdge(width, height, Edge.LEFT, getRgb)
+        val rightRes = scanEdge(width, height, Edge.RIGHT, getRgb)
+
+        var topStop = topRes.stop
+        var bottomStop = bottomRes.stop
+        var leftStop = leftRes.stop
+        var rightStop = rightRes.stop
+
+        if (GUARD_MIXED_POLARITY) {
+            val hasWhiteBorder = listOf(topRes, bottomRes, leftRes, rightRes)
+                .any { it.polarity == BorderPolarity.WHITE && it.stop > 6 }
+            if (hasWhiteBorder) {
+                if (topRes.polarity == BorderPolarity.BLACK) topStop = 0
+                if (bottomRes.polarity == BorderPolarity.BLACK) bottomStop = 0
+                if (leftRes.polarity == BorderPolarity.BLACK) leftStop = 0
+                if (rightRes.polarity == BorderPolarity.BLACK) rightStop = 0
+            }
+        }
+
+        val left = leftStop
+        val top = topStop
+        val right = width - rightStop
+        val bottom = height - bottomStop
 
         if (left == 0 && top == 0 && right == width && bottom == height) return null
 
@@ -77,14 +107,54 @@ object SmartBorderCropper {
         val cropH = bottom - top
         if (cropW < 40 || cropH < 40) return null
 
-        // Blank page guard: keep original if remaining area < 35%
         val origArea = width.toLong() * height.toLong()
         val cropArea = cropW.toLong() * cropH.toLong()
-        if (origArea > 0 && cropArea.toDouble() / origArea < 0.35) {
+        val areaRatio = if (origArea > 0L) cropArea.toDouble() / origArea else 1.0
+        val resultRect = Rect(left, top, right, bottom)
+
+        if (
+            origArea > 0L && (
+                areaRatio < 0.15 ||
+                    (areaRatio < 0.35 && estimateInteriorStdDev(resultRect, getRgb) < 12f)
+                )
+        ) {
             return null
         }
 
-        return Rect(left, top, right, bottom)
+        return resultRect
+    }
+
+    private inline fun estimateInteriorStdDev(
+        rect: Rect,
+        getRgb: (x: Int, y: Int) -> Triple<Int, Int, Int>,
+    ): Float {
+        val rw = rect.width()
+        val rh = rect.height()
+        if (rw <= 4 || rh <= 4) return 0f
+
+        val stepX = max(1, rw / 32)
+        val stepY = max(1, rh / 32)
+        var sum = 0f
+        var sumSq = 0f
+        var count = 0
+
+        var y = rect.top
+        while (y < rect.bottom) {
+            var x = rect.left
+            while (x < rect.right) {
+                val (r, g, b) = getRgb(x, y)
+                val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                sum += luma
+                sumSq += luma * luma
+                count++
+                x += stepX
+            }
+            y += stepY
+        }
+
+        if (count == 0) return 0f
+        val mean = sum / count
+        return sqrt(max(0f, sumSq / count - mean * mean))
     }
 
     private inline fun scanEdge(
@@ -92,28 +162,32 @@ object SmartBorderCropper {
         height: Int,
         edge: Edge,
         getRgb: (x: Int, y: Int) -> Triple<Int, Int, Int>,
-    ): Int {
+    ): EdgeResult {
         val isHorizontal = edge == Edge.TOP || edge == Edge.BOTTOM
         val dim = if (isHorizontal) height else width
         val length = if (isHorizontal) width else height
         val maxCropPx = (dim * MAX_CROP_PERCENT) / 100
-        if (maxCropPx <= 0) return 0
+        if (maxCropPx <= 0) return EdgeResult(0, BorderPolarity.NONE)
 
         val step = if (length > 2400) 2 else 1
         val scanLimit = min(dim / 2, maxCropPx + LOOK_AHEAD_PX + 4)
+        if (scanLimit <= 0) return EdgeResult(0, BorderPolarity.NONE)
 
         val stats = ArrayList<LineStat>(scanLimit)
         for (d in 0 until scanLimit) {
             stats.add(computeLineStat(width, height, edge, d, step, getRgb))
         }
 
+        val (polarity, entryIndex) = findBorderEntry(stats, maxCropPx)
+        if (polarity == BorderPolarity.NONE) return EdgeResult(0, BorderPolarity.NONE)
+
         var smartStop = 0
         var lastValid: LineStat? = null
-        var d = 0
+        var d = entryIndex
 
         while (d < maxCropPx && d < stats.size) {
             val current = stats[d]
-            if (isValidBorder(current, lastValid)) {
+            if (isValidBorder(current, lastValid, polarity)) {
                 lastValid = current
                 d++
                 smartStop = d
@@ -121,14 +195,14 @@ object SmartBorderCropper {
             }
 
             var bridged = false
-            if (LOOK_AHEAD_PX > 0 && d > 0 && lastValid != null) {
+            if (LOOK_AHEAD_PX > 0 && d > entryIndex && lastValid != null) {
                 val maxBridge = min(LOOK_AHEAD_PX, maxCropPx - d - 3)
                 for (jump in 1..maxBridge) {
                     val resumeIdx = d + jump
                     if (resumeIdx + 2 >= stats.size) break
-                    val r0 = isValidBorder(stats[resumeIdx], lastValid)
-                    val r1 = isValidBorder(stats[resumeIdx + 1], stats[resumeIdx])
-                    val r2 = isValidBorder(stats[resumeIdx + 2], stats[resumeIdx + 1])
+                    val r0 = isValidBorder(stats[resumeIdx], lastValid, polarity)
+                    val r1 = isValidBorder(stats[resumeIdx + 1], stats[resumeIdx], polarity)
+                    val r2 = isValidBorder(stats[resumeIdx + 2], stats[resumeIdx + 1], polarity)
                     if (r0 && r1 && r2) {
                         d = resumeIdx + 1
                         smartStop = d
@@ -142,7 +216,35 @@ object SmartBorderCropper {
             if (!bridged) break
         }
 
-        return if (smartStop > 0) max(0, smartStop - SAFETY_PADDING_PX) else 0
+        val paddedStop = if (smartStop > 0) max(0, smartStop - SAFETY_PADDING_PX) else 0
+        return EdgeResult(paddedStop, polarity)
+    }
+
+    private fun findBorderEntry(
+        stats: List<LineStat>,
+        maxCropPx: Int,
+    ): Pair<BorderPolarity, Int> {
+        if (stats.isEmpty()) return BorderPolarity.NONE to 0
+
+        val p0 = detectEdgePolarity(stats[0])
+        if (p0 != BorderPolarity.NONE && isValidBorder(stats[0], null, p0)) {
+            return p0 to 0
+        }
+
+        val maxEntrySkip = min(min(3, LOOK_AHEAD_PX), min(maxCropPx - 3, stats.size - 3))
+        for (start in 1..maxEntrySkip) {
+            val pol = detectEdgePolarity(stats[start])
+            if (pol == BorderPolarity.NONE) continue
+            if (
+                isValidBorder(stats[start], null, pol) &&
+                isValidBorder(stats[start + 1], stats[start], pol) &&
+                isValidBorder(stats[start + 2], stats[start + 1], pol)
+            ) {
+                return pol to start
+            }
+        }
+
+        return BorderPolarity.NONE to 0
     }
 
     private inline fun computeLineStat(
@@ -219,8 +321,20 @@ object SmartBorderCropper {
         )
     }
 
-    private fun isValidBorder(stat: LineStat, prev: LineStat?): Boolean {
-        if (stat.meanLuma < MIN_BORDER_LUMA) return false
+    private fun detectEdgePolarity(stat: LineStat): BorderPolarity {
+        return when {
+            stat.meanLuma >= MIN_BORDER_LUMA -> BorderPolarity.WHITE
+            ENABLE_BLACK_BORDER && stat.meanLuma <= MAX_BLACK_LUMA -> BorderPolarity.BLACK
+            else -> BorderPolarity.NONE
+        }
+    }
+
+    private fun isValidBorder(stat: LineStat, prev: LineStat?, polarity: BorderPolarity): Boolean {
+        when (polarity) {
+            BorderPolarity.WHITE -> if (stat.meanLuma < MIN_BORDER_LUMA) return false
+            BorderPolarity.BLACK -> if (stat.meanLuma > MAX_BLACK_LUMA) return false
+            BorderPolarity.NONE -> return false
+        }
         if (stat.stdDev > MAX_INTRA_ROW_STD_DEV) return false
         if (stat.inkRatio > MAX_INK_PIXEL_RATIO) return false
         if (prev != null) {
