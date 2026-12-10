@@ -101,6 +101,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
     private var cropJob: Job? = null
 
     private var config: Config? = null
+    private var zoomToBottom: Boolean = false
 
     var onImageLoaded: (() -> Unit)? = null
     var onImageLoadError: ((Throwable?) -> Unit)? = null
@@ -160,9 +161,11 @@ open class ReaderPageImageView @JvmOverloads constructor(
     }
 
     open fun onPageSelected(forward: Boolean) {
+        zoomToBottom = !forward
         with(pageView as? SubsamplingScaleImageView) {
             if (this == null) return
             if (isReady) {
+                scrollToEdge(config, toBottom = zoomToBottom)
                 landscapeZoom(forward)
             } else {
                 setOnImageEventListener(
@@ -233,6 +236,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
     }
 
     fun recycle() {
+        zoomToBottom = false
         cropJob?.cancel()
         cropJob = null
         stripRequest?.dispose()
@@ -326,17 +330,22 @@ open class ReaderPageImageView @JvmOverloads constructor(
         applyPageColorFilter()
     }
 
+    private fun SubsamplingScaleImageView.scrollToEdge(config: Config?, toBottom: Boolean) {
+        val y = if (toBottom) sHeight.toFloat() else 0F
+        when (config?.zoomStartPosition) {
+            ZoomStartPosition.LEFT -> setScaleAndCenter(scale, PointF(0F, y))
+            ZoomStartPosition.RIGHT -> setScaleAndCenter(scale, PointF(sWidth.toFloat(), y))
+            ZoomStartPosition.CENTER -> setScaleAndCenter(scale, PointF(sWidth / 2F, y))
+            null -> setScaleAndCenter(scale, PointF(center?.x ?: (sWidth / 2F), y))
+        }
+    }
+
     private fun SubsamplingScaleImageView.setupZoom(config: Config?) {
         // 5x zoom
         maxScale = scale * MAX_ZOOM_SCALE
         setDoubleTapZoomScale(scale * 2)
 
-        when (config?.zoomStartPosition) {
-            ZoomStartPosition.LEFT -> setScaleAndCenter(scale, PointF(0F, 0F))
-            ZoomStartPosition.RIGHT -> setScaleAndCenter(scale, PointF(sWidth.toFloat(), 0F))
-            ZoomStartPosition.CENTER -> setScaleAndCenter(scale, PointF(sWidth / 2F, 0F))
-            null -> {}
-        }
+        scrollToEdge(config, toBottom = zoomToBottom)
     }
 
     private fun setNonAnimatedImage(
